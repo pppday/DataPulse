@@ -51,4 +51,8 @@ public class AgentQueryResultVO {
     private String datasourceName;
     /** 本次 Text-to-SQL 自动检索并参考的 Few-Shot 范例问题列表 */
     private List<String> fewShotQuestions;
+    /** 响应类型：SQL_RESULT（正常查数）/ SECURITY_BLOCK（AST安全阻断）/ CHITCHAT_GUIDANCE（非查数日常闲聊友好引导） */
+    private String responseType;
+    /** 针对当前数据源动态生成的推荐分析提问（常用于非查数引导卡片一键发起） */
+    private List<String> suggestedPrompts;
 }

@@ -11,19 +11,13 @@
     >
       <template #actions>
         <div class="flex flex-wrap items-center gap-3">
-          <div class="dp-select-pill">
-            <Server class="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
-            <span class="text-xs text-slate-500 font-medium">当前数仓:</span>
-            <select
-              :value="datasourceStore.currentDatasourceId"
-              @change="handleDatasourceChange(Number($event.target.value))"
-              class="bg-transparent text-xs font-semibold text-ink-900 focus:outline-none cursor-pointer"
-            >
-              <option v-for="ds in datasourceStore.datasources" :key="ds.id" :value="ds.id">
-                {{ ds.name }} ({{ ds.databaseName }})
-              </option>
-            </select>
-          </div>
+          <DatasourceSelect
+            :model-value="datasourceStore.currentDatasourceId"
+            :datasources="datasourceStore.datasources"
+            variant="inline"
+            align="right"
+            @change="handleDatasourceChange"
+          />
 
           <button
             @click="fetchTables"
@@ -405,6 +399,7 @@ import { useAuthStore } from '../stores/auth'
 import { useDatasourceStore } from '../stores/datasource'
 import { useToastStore } from '../stores/toast'
 import PageHeader from '../components/PageHeader.vue'
+import DatasourceSelect from '../components/DatasourceSelect.vue'
 import {
   Table2,
   RefreshCw,

@@ -133,7 +133,8 @@
 
   .dp-chip,
   .dp-chip-danger,
-  .dp-chip-warning {
+  .dp-chip-warning,
+  .dp-chip-info {
     @apply inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition-all duration-150 cursor-pointer;
   }
 
@@ -147,6 +148,10 @@
 
   .dp-chip-warning {
     @apply border-accent-200 bg-accent-50/70 text-accent-700 hover:border-accent-300 hover:bg-accent-100/60;
+  }
+
+  .dp-chip-info {
+    @apply border-slate-200/90 bg-slate-100/75 text-slate-600 hover:border-slate-300 hover:bg-slate-100 hover:text-ink-900;
   }
 
   .dp-badge,

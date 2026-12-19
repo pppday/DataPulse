@@ -227,15 +227,12 @@
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="block font-semibold text-slate-700 mb-1">数据库类型</label>
-              <select
+              <StyleSelect
                 v-model="form.dbType"
-                @change="handleDbTypeChange"
+                :options="dbTypeOptions"
                 :disabled="isReadOnly"
-                class="dp-input py-2 bg-white"
-              >
-                <option value="MYSQL">MySQL 8.0 / 5.7</option>
-                <option value="POSTGRESQL">PostgreSQL 16 / pgvector</option>
-              </select>
+                @change="handleDbTypeChange"
+              />
             </div>
             <div>
               <label class="block font-semibold text-slate-700 mb-1">目标库名 (Database)</label>
@@ -381,6 +378,7 @@ import { useAuthStore } from '../stores/auth'
 import { useDatasourceStore } from '../stores/datasource'
 import { useToastStore } from '../stores/toast'
 import PageHeader from '../components/PageHeader.vue'
+import StyleSelect from '../components/StyleSelect.vue'
 import { Server, Database, Plus, RefreshCw, Loader2, Edit3, Trash2, Check, Star, Lock, X } from 'lucide-vue-next'
 
 const authStore = useAuthStore()
@@ -396,6 +394,23 @@ const testing = ref(false)
 const saving = ref(false)
 const testResult = ref(null)
 const isEditing = ref(false)
+
+const dbTypeOptions = [
+  {
+    value: 'MYSQL',
+    label: 'MySQL 8.0 / 5.7',
+    sublabel: '默认端口 3306 · 反引号方言',
+    badge: 'MySQL',
+    badgeClass: 'bg-pine-50 text-pine-700 border-pine-200/80'
+  },
+  {
+    value: 'POSTGRESQL',
+    label: 'PostgreSQL 16 / pgvector',
+    sublabel: '默认端口 5432 · 双引号方言',
+    badge: 'PG',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-200/90'
+  }
+]
 
 const form = reactive({
   id: null,

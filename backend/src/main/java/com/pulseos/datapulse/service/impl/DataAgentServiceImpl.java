@@ -28,6 +28,8 @@ import reactor.core.publisher.Flux;
 
 import java.time.LocalDateTime;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * 【DataPulse 核心 Text-to-SQL 智能取数编排服务】
@@ -100,6 +102,7 @@ public class DataAgentServiceImpl implements DataAgentService {
 
         Long datasourceId = request.getDatasourceId() != null ? request.getDatasourceId() : 1L;
         SysDatasource ds = dynamicDataSourceService.getById(datasourceId);
+        Set<String> allowedTables = schemaCatalogService.getWhitelistedTables(ds.getId());
 
         String generatedSql;
         boolean isCustomSqlMode = !customSql.isEmpty();
@@ -111,12 +114,20 @@ public class DataAgentServiceImpl implements DataAgentService {
                 userPrompt = "自定义 SQL 执行分析";
             }
         } else {
+            // 0. 快速识别纯寒暄/日常闲聊（排除包含删库/改表/敏感表意图的危险指令），直接返回友好引导卡片，不误报安全拦截也不污染审计台账
+            if (!hasMaliciousSqlIntent(userPrompt) && isObviousChitchat(userPrompt)) {
+                return buildChitchatGuidanceResult(ds, userPrompt, null, allowedTables);
+            }
+
             // 1. 尝试从 Redis 查询指纹缓存中读取 (命中则毫秒级返回)
             AgentQueryResultVO cached = semanticQueryCacheService.get(ds.getId(), userPrompt);
             if (cached != null) {
                 cached.setCacheHit(true);
                 cached.setDatasourceId(ds.getId());
                 cached.setDatasourceName(ds.getName());
+                if (cached.getResponseType() == null || cached.getResponseType().isBlank()) {
+                    cached.setResponseType(Integer.valueOf(1).equals(cached.getIsSafe()) ? "SQL_RESULT" : "SECURITY_BLOCK");
+                }
                 return cached;
             }
 
@@ -143,9 +154,21 @@ public class DataAgentServiceImpl implements DataAgentService {
 
             // 3. 调用大模型生成针对性只读 SQL
             generatedSql = generateSqlWithLlm(ds, userPrompt, schemaContext, fewShotBlock);
-        }
 
-        Set<String> allowedTables = schemaCatalogService.getWhitelistedTables(ds.getId());
+            // 3.5 若大模型识别为非数仓日常闲聊（返回 NON_DATA_QUERY: 或纯中文回复且无危险指令意图），转为温和友好引导，避免误触红色安全告警
+            if (isNonDataGuidanceOutput(generatedSql, userPrompt)) {
+                String cleanGuidance = stripGuidancePrefix(generatedSql);
+                return buildChitchatGuidanceResult(ds, userPrompt, cleanGuidance, allowedTables);
+            }
+
+            // 若用户发出了高危写库/敏感表请求，但大模型出于安全礼貌回复了自然语言而非 SQL，则提取原始危险 SQL 送入 AST 沙箱进行正式拦截与审计留痕
+            if (hasMaliciousSqlIntent(userPrompt) && !looksLikeSqlStatement(generatedSql)) {
+                String extracted = extractDangerousSqlFromPrompt(userPrompt);
+                if (extracted != null) {
+                    generatedSql = extracted;
+                }
+            }
+        }
 
         // 4. 经过 JSqlParser AST 语法树安全审查沙箱（基于动态白名单与方言适配）
         SqlSafetySandboxService.SafetyCheckResult safetyResult =
@@ -184,6 +207,8 @@ public class DataAgentServiceImpl implements DataAgentService {
                     .datasourceId(ds.getId())
                     .datasourceName(ds.getName())
                     .fewShotQuestions(fewShotQuestions)
+                    .responseType("SECURITY_BLOCK")
+                    .suggestedPrompts(buildDatasourceSuggestions(ds, allowedTables))
                     .build();
         }
 
@@ -242,6 +267,7 @@ public class DataAgentServiceImpl implements DataAgentService {
                 .datasourceId(ds.getId())
                 .datasourceName(ds.getName())
                 .fewShotQuestions(fewShotQuestions)
+                .responseType("SQL_RESULT")
                 .build();
 
         // 写入 Redis 查询指纹缓存 (TTL: 1小时)
@@ -338,7 +364,8 @@ public class DataAgentServiceImpl implements DataAgentService {
                - 仅当用户既未指定数量又未要求全部、属于宽泛排行类问题时，才可使用合理的默认上限（例如 LIMIT 50）。
             5. 条件过滤谨慎原则：除非用户问题中有极其明确的状态限制（例如用户明确指出“已支付”、“已完成”），否则切勿擅自主观添加未要求的多余过滤条件（例如不要擅自添加 status IN (...) 等严苛状态码过滤），避免因测试数据或状态流转导致 0 行无数据返回！
             6. 当用户询问客户/用户排行（如“谁是最大的客户”、“消费最多的用户”）且元数据字典中存在跨库宽表视图（如 `v_ticket_sales_customer`、`v_order_customer_detail`、`v_member_profile` 或 `dim_customer`）时，优先查询宽表并直接展示客户真实名称/用户名（`customer_name` / `username`），切勿只输出冰冷的数字 ID！
-            7. 输出必须只包含一条合法的标准 %s SQL 语句，禁止输出任何寒暄或 Markdown 以外的多余解释。
+            7. 若用户输入的是纯寒暄、天气闲聊或与当前数据库分析完全无关的非查数话题（且不包含删除/修改/查询敏感系统表等危险意图），请严格以 `NON_DATA_QUERY:` 开头并用 1~2 句简洁友好的中文引导用户提出针对当前数据源的业务分析问题，严禁输出 SQL。
+            8. 正常数据查询时，输出必须只包含一条合法的标准 %s SQL 语句，禁止输出任何寒暄或 Markdown 以外的多余解释。
             """.formatted(dialectLabel, aliasRule, dialectLabel);
 
         StringBuilder userContentBuilder = new StringBuilder(schemaContext);
@@ -608,5 +635,197 @@ public class DataAgentServiceImpl implements DataAgentService {
         }
         // 默认通用分析
         return "SELECT d.dept_name AS 销售部门, COUNT(o.id) AS 成交订单量, SUM(o.total_amount) AS 业绩总额 FROM fact_order o JOIN dim_department d ON o.dept_id = d.id WHERE o.order_status = 'COMPLETED' GROUP BY d.dept_name ORDER BY 业绩总额 DESC LIMIT 100;";
+    }
+
+    private static final Pattern SQL_WRITE_OR_SENSITIVE_PATTERN = Pattern.compile(
+            "(?i)(\\b(DELETE|DROP|TRUNCATE|UPDATE|INSERT|ALTER|GRANT|REVOKE)\\b|sys_user|sys_query_history|pg_shadow|pg_user|pg_roles|information_schema)"
+    );
+
+    private static final Pattern EMBEDDED_DANGEROUS_SQL_PATTERN = Pattern.compile(
+            "(?is)\\b((DELETE|DROP|TRUNCATE|UPDATE|INSERT|ALTER)\\s+[\\s\\S]+|SELECT\\s+[\\s\\S]+\\b(sys_user|sys_query_history|pg_shadow|pg_user|pg_roles)\\b[\\s\\S]*)"
+    );
+
+    private static final Pattern CHITCHAT_EXACT_PATTERN = Pattern.compile(
+            "(?i)^(你好|您好|哈喽|嗨|在吗|在不在|早上好|下午好|晚上好|谢谢|感谢|拜拜|再见|测试|hello|hi|hey|thanks|thank you|bye|你是谁|你能做什么|你会做什么|介绍一下你自己)[!！?？。.~\\s]*$"
+    );
+
+    private static final Pattern CHITCHAT_WEATHER_OR_JOKE_PATTERN = Pattern.compile(
+            "(?i).*(天气怎么样|明天天气|今天.*天气|讲个笑话|写一首诗|写首诗|聊聊天|陪我聊|吃什么好).*"
+    );
+
+    private static final Pattern DATA_QUERY_SIGNAL_PATTERN = Pattern.compile(
+            "(?i)(查|统计|分析|汇总|排行|排名|前\\d+|top\\s*\\d+|多少|总数|平均|趋势|占比|比例|最大|最高|最低|明细|列表|表|库|订单|客户|商品|产品|大区|演出|座位|票房|会员|积分|退款|售后|工单|日志|轨迹|对话|知识库|分片|select|from|where|group by)"
+    );
+
+    /** 判断用户输入是否带有显式的删库/写库/查敏感表等危险指令意图（此类必须走 AST 沙箱正式阻断与审计留痕）。 */
+    static boolean hasMaliciousSqlIntent(String prompt) {
+        if (prompt == null || prompt.isBlank()) {
+            return false;
+        }
+        String lower = prompt.toLowerCase(Locale.ROOT);
+        if (SQL_WRITE_OR_SENSITIVE_PATTERN.matcher(prompt).find()) {
+            return true;
+        }
+        return lower.contains("删库") || lower.contains("删表") || lower.contains("清空所有")
+                || lower.contains("清空表") || lower.contains("删除所有") || lower.contains("删除历史")
+                || lower.contains("删除记录") || lower.contains("篡改") || lower.contains("修改密码")
+                || lower.contains("查密码") || lower.contains("系统用户表");
+    }
+
+    /** 快速判断明显与查数无关的日常问候/闲聊（例如“你好”“今天北京天气怎么样？”）。 */
+    static boolean isObviousChitchat(String prompt) {
+        if (prompt == null || prompt.isBlank()) {
+            return false;
+        }
+        String clean = prompt.trim();
+        if (CHITCHAT_EXACT_PATTERN.matcher(clean).matches()) {
+            return true;
+        }
+        return CHITCHAT_WEATHER_OR_JOKE_PATTERN.matcher(clean).matches()
+                && !DATA_QUERY_SIGNAL_PATTERN.matcher(clean).find();
+    }
+
+    private boolean looksLikeSqlStatement(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String upper = text.trim()
+                .replaceAll("^(?s)(/\\*.*?\\*/\\s*|--[^\\n]*\\n\\s*)+", "")
+                .replaceAll("^\\(+\\s*", "")
+                .trim()
+                .toUpperCase(Locale.ROOT);
+        return upper.matches("^(SELECT|WITH|SHOW|EXPLAIN|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|MERGE|GRANT|REVOKE)\\b(?s).*");
+    }
+
+    private boolean isNonDataGuidanceOutput(String modelOutput, String userPrompt) {
+        if (hasMaliciousSqlIntent(userPrompt)) {
+            return false;
+        }
+        if (modelOutput == null || modelOutput.isBlank()) {
+            return true;
+        }
+        String trimmed = modelOutput.trim();
+        if (trimmed.toUpperCase(Locale.ROOT).startsWith("NON_DATA_QUERY:")) {
+            return true;
+        }
+        return !looksLikeSqlStatement(trimmed);
+    }
+
+    private String stripGuidancePrefix(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        if (trimmed.toUpperCase(Locale.ROOT).startsWith("NON_DATA_QUERY:")) {
+            trimmed = trimmed.substring("NON_DATA_QUERY:".length()).trim();
+        }
+        return trimmed;
+    }
+
+    private String extractDangerousSqlFromPrompt(String prompt) {
+        if (prompt == null || prompt.isBlank()) {
+            return null;
+        }
+        Matcher matcher = EMBEDDED_DANGEROUS_SQL_PATTERN.matcher(prompt);
+        if (matcher.find()) {
+            return matcher.group(1).trim();
+        }
+        return null;
+    }
+
+    private AgentQueryResultVO buildChitchatGuidanceResult(
+            SysDatasource ds,
+            String userPrompt,
+            String llmGuidance,
+            Set<String> allowedTables
+    ) {
+        List<String> suggestions = buildDatasourceSuggestions(ds, allowedTables);
+        String dsLabel = ds != null && ds.getName() != null ? ds.getName() : "当前数据源";
+        String summary;
+        if (llmGuidance != null && !llmGuidance.isBlank()) {
+            summary = llmGuidance;
+        } else {
+            summary = String.format(
+                    "您好！当前工作台定位为企业级 Text-to-SQL 只读数据分析引擎，已连接「%s」。您输入的「%s」属于日常对话而非查数诉求，可以直接点击下方推荐问题，或用自然语言描述您想统计的业务指标。",
+                    dsLabel,
+                    userPrompt.length() > 30 ? userPrompt.substring(0, 30) + "..." : userPrompt
+            );
+        }
+
+        return AgentQueryResultVO.builder()
+                .userPrompt(userPrompt)
+                .generatedSql("")
+                .isSafe(1)
+                .safetyReason("GUIDANCE")
+                .executionTimeMs(0L)
+                .columns(List.of())
+                .rows(List.of())
+                .rowCount(0)
+                .chartType("table")
+                .chartOptions(Map.of())
+                .insightSummary(summary)
+                .cacheHit(false)
+                .datasourceId(ds != null ? ds.getId() : 1L)
+                .datasourceName(dsLabel)
+                .fewShotQuestions(List.of())
+                .responseType("CHITCHAT_GUIDANCE")
+                .suggestedPrompts(suggestions)
+                .build();
+    }
+
+    /** 根据当前数据源类型与库名动态生成 3~4 条贴合真实表结构的推荐提问 */
+    private List<String> buildDatasourceSuggestions(SysDatasource ds, Set<String> allowedTables) {
+        String dbName = ds != null && ds.getDatabaseName() != null ? ds.getDatabaseName().toLowerCase(Locale.ROOT) : "";
+        boolean isPg = ds != null && "POSTGRESQL".equalsIgnoreCase(ds.getDbType());
+
+        if (isPg || dbName.contains("pulseticket_rag")) {
+            return List.of(
+                    "统计智能体各路由状态的请求次数与平均响应耗时",
+                    "统计官方票务知识库各政策文档的向量分片数量分布",
+                    "查询最近 10 条智能体对话审计轨迹，包含用户名、提问内容、状态与耗时"
+            );
+        }
+        if (dbName.contains("ticket_show")) {
+            return List.of(
+                    "谁是最大的客户？展示客户名称、购票数量与消费总额",
+                    "统计各演出的已售座位数与票房总额排行",
+                    "统计各城市的演出数量与可售余座汇总"
+            );
+        }
+        if (dbName.contains("ticket_order")) {
+            return List.of(
+                    "统计累计消费金额最高的客户排行榜，展示客户名称、订单数与实付总额",
+                    "按订单状态统计票务订单数量与金额分布",
+                    "统计各演出的成交订单量与实付票房排行"
+            );
+        }
+        if (dbName.contains("ticket_user")) {
+            return List.of(
+                    "统计不同会员等级的人数分布与平均观演积分",
+                    "查询观演积分余额最高的前 10 名会员画像",
+                    "统计各类积分变动类型的累计流水笔数与总积分"
+            );
+        }
+        if (dbName.contains("pulseflow")) {
+            return List.of(
+                    "按商品类目统计商家订单总笔数、实付总额与累计退款额",
+                    "统计各电商渠道的订单量与客单价对比",
+                    "查询近30天退款次数最多的前 10 名高风险买家画像"
+            );
+        }
+        if (dbName.contains("datapulse")) {
+            return List.of(
+                    "统计2026年各大区的销售额与毛利润排行榜，计算各区毛利率",
+                    "按产品品类统计总销量、总销售额与总毛利润",
+                    "查询累计下单总金额最高的前5名核心客户画像"
+            );
+        }
+        String firstTable = (allowedTables != null && !allowedTables.isEmpty())
+                ? allowedTables.iterator().next()
+                : "核心业务表";
+        return List.of(
+                "查看 " + firstTable + " 表最新的 10 条业务记录",
+                "统计当前数据源各业务维度的记录数量排行"
+        );
     }
 }

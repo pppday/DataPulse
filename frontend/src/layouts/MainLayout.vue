@@ -48,20 +48,14 @@
 
         <!-- Right Controls -->
         <div class="flex items-center space-x-2 sm:space-x-2.5 flex-shrink-0">
-          <!-- Active Datasource Selector -->
-          <div class="dp-select-pill flex-shrink-0">
-            <Server class="w-3.5 h-3.5 text-slate-500 flex-shrink-0" />
-            <select
-              :value="datasourceStore.currentDatasourceId"
-              @change="handleDatasourceSwitch(Number($event.target.value))"
-              class="bg-transparent text-xs font-medium text-ink-900 focus:outline-none cursor-pointer w-[112px] xl:w-[140px] truncate"
-              title="当前分析目标数据源"
-            >
-              <option v-for="ds in datasourceStore.datasources" :key="ds.id" :value="ds.id">
-                {{ ds.name }}
-              </option>
-            </select>
-          </div>
+          <!-- Active Datasource Selector (Custom Atelier Porcelain Dropdown) -->
+          <DatasourceSelect
+            :model-value="datasourceStore.currentDatasourceId"
+            :datasources="datasourceStore.datasources"
+            variant="compact"
+            align="right"
+            @change="handleDatasourceSwitch"
+          />
 
           <!-- Operational Health Indicator -->
           <div
@@ -87,10 +81,10 @@
                 {{ (authStore.user?.realName || authStore.user?.username || 'U').slice(0, 1) }}
               </div>
               <span
-                class="text-ink-900 font-semibold hidden sm:inline max-w-[68px] xl:max-w-[96px] truncate"
+                class="text-ink-900 font-semibold hidden sm:inline max-w-[96px] truncate"
                 :title="authStore.user?.realName || authStore.user?.username || '用户'"
               >
-                {{ authStore.user?.realName || authStore.user?.username || '用户' }}
+                {{ compactUserName }}
               </span>
               <span
                 class="whitespace-nowrap flex-shrink-0"
@@ -224,11 +218,12 @@
  * 3. 右上角用户身份菜单（支持一键切换管理员/分析师演示 RBAC 权限差异，以及安全退出）；
  * 4. 子路由视图的过渡动画与关键页面 keep-alive 状态保活。
  */
-import { ref, onMounted, onUnmounted } from 'vue'
+import { computed, ref, onMounted, onUnmounted } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useDatasourceStore } from '../stores/datasource'
 import { useToastStore } from '../stores/toast'
+import DatasourceSelect from '../components/DatasourceSelect.vue'
 import {
   Activity,
   Terminal,
@@ -263,6 +258,12 @@ const navItems = [
 
 // 判断某导航项是否为当前激活路由
 const isActive = (p) => route.path === p
+
+// 导航栏胶囊展示精简姓名（去掉括号头衔避免出现“企业总架...”的生硬截断；完整头衔保留在下拉菜单与 tooltip）
+const compactUserName = computed(() => {
+  const raw = authStore.user?.realName || authStore.user?.username || '用户'
+  return raw.split(/[（(]/)[0].trim() || raw
+})
 
 // 顶栏下拉切换全局分析数仓：更新 Pinia 状态后，工作台与字典页会通过 watch 自动联动切换
 const handleDatasourceSwitch = (newId) => {

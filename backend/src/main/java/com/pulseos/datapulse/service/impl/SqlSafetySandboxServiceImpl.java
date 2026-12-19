@@ -88,6 +88,16 @@ public class SqlSafetySandboxServiceImpl implements SqlSafetySandboxService {
             cleanSql = cleanSql.substring(0, cleanSql.length() - 1).trim();
         }
 
+        // 若内容根本不是以 SQL 动词开头（例如大模型返回的中文自然语言回复），直接拒绝对其做中文别名加引号改写，避免破坏原文本
+        if (!startsWithSqlVerb(cleanSql)) {
+            log.warn("[SQL AST 语法解析跳过] 非 SQL 文本输入: {}", cleanSql.length() > 120 ? cleanSql.substring(0, 120) + "..." : cleanSql);
+            return SafetyCheckResult.builder()
+                    .safe(false)
+                    .reason("【非数据查询请求】输入内容未能推导出标准只读 SQL，请提出具体的业务分析疑问")
+                    .sanitizedSql(cleanSql)
+                    .build();
+        }
+
         // 按数据库方言规范化中文列别名（MySQL 用反引号，PostgreSQL 用双引号并修正误用的反引号）
         cleanSql = normalizeChineseAliases(cleanSql, isPg);
 
@@ -244,6 +254,21 @@ public class SqlSafetySandboxServiceImpl implements SqlSafetySandboxService {
             }
         }
         return sb.toString();
+    }
+
+    /**
+     * 判断文本是否以常见 SQL 动词开头（允许前置空白、括号及 SQL 注释），避免把自然语言闲聊文本送进中文别名引号改写器。
+     */
+    private boolean startsWithSqlVerb(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String stripped = text.trim()
+                .replaceAll("^(?s)(/\\*.*?\\*/\\s*|--[^\\n]*\\n\\s*)+", "")
+                .replaceAll("^\\(+\\s*", "")
+                .trim()
+                .toUpperCase(Locale.ROOT);
+        return stripped.matches("^(SELECT|WITH|SHOW|EXPLAIN|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|MERGE|GRANT|REVOKE|CALL|SET|USE|DESC|DESCRIBE)\\b(?s).*");
     }
 
     private boolean isChinese(char c) {

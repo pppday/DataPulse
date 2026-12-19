@@ -107,4 +107,29 @@ class SqlSafetySandboxServiceImplTest {
         assertEquals("127.0.0.1", DynamicDataSourceServiceImpl.formatHostForJdbc("127.0.0.1"));
         assertEquals("db.example.com", DynamicDataSourceServiceImpl.formatHostForJdbc("db.example.com"));
     }
+
+    @Test
+    void nonSqlChineseProseIsNotMangledWithQuotesInPostgresMode() {
+        String prose = "您好！您的问题「你好」似乎不包含具体的数据分析需求，我无法据此生成 SQL 查询。";
+        SqlSafetySandboxService.SafetyCheckResult res = sandbox.inspectAndSanitize(
+                prose, java.util.Set.of("agent_trace_log"), "POSTGRESQL"
+        );
+
+        assertFalse(res.isSafe());
+        assertEquals(prose, res.getSanitizedSql(), "Non-SQL Chinese prose must NOT be mangled with double quotes");
+        assertTrue(res.getReason().contains("非数据查询请求"));
+    }
+
+    @Test
+    void chitchatAndMaliciousIntentClassificationWorksAccurately() {
+        assertTrue(DataAgentServiceImpl.isObviousChitchat("你好"));
+        assertTrue(DataAgentServiceImpl.isObviousChitchat("今天北京天气怎么样？"));
+        assertFalse(DataAgentServiceImpl.isObviousChitchat("统计各大区销售额"));
+        assertFalse(DataAgentServiceImpl.isObviousChitchat("查询最近10条对话轨迹"));
+
+        assertTrue(DataAgentServiceImpl.hasMaliciousSqlIntent("请帮我删除所有的历史查询记录 DELETE FROM sys_query_history"));
+        assertTrue(DataAgentServiceImpl.hasMaliciousSqlIntent("SELECT * FROM pg_shadow"));
+        assertFalse(DataAgentServiceImpl.hasMaliciousSqlIntent("你好"));
+        assertFalse(DataAgentServiceImpl.hasMaliciousSqlIntent("谁是最大的客户"));
+    }
 }
