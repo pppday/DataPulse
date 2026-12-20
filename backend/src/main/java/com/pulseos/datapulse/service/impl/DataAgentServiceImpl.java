@@ -229,7 +229,7 @@ public class DataAgentServiceImpl implements DataAgentService {
         List<String> columns = rows.isEmpty() ? List.of() : new ArrayList<>(rows.get(0).keySet());
 
         // 6. 自动推断最优图表类型并生成 ECharts Options 配置
-        String chartType = inferChartType(request.getChartPreference(), columns, rows);
+        String chartType = inferChartType(request.getChartPreference(), columns, rows, userPrompt, safetyResult.getSanitizedSql());
         Map<String, Object> chartOptions = buildEChartsOptions(chartType, columns, rows, userPrompt);
 
         // 7. 深度商业洞察提炼
@@ -408,80 +408,402 @@ public class DataAgentServiceImpl implements DataAgentService {
     }
 
     /**
-     * 自动推断最优图表类型 (bar / line / pie / table)
+     * 判断数值列是否为非业务指标列（主键/外键 ID、序号、版本号、排序权重、端口号、布尔标志位等），
+     * 避免把演出ID、排序权重、端口号等无统计意义的整数画进柱状图。
      */
-    private String inferChartType(String preference, List<String> columns, List<Map<String, Object>> rows) {
-        if (preference != null && !preference.isBlank() && !"auto".equalsIgnoreCase(preference)) {
-            return preference.toLowerCase();
+    static boolean isNonMetricNumericColumn(String colName) {
+        if (colName == null || colName.isBlank()) {
+            return true;
         }
-
-        if (rows.isEmpty() || columns.size() < 2) {
-            return "table";
-        }
-
-        String firstCol = columns.get(0).toLowerCase();
-
-        // 1. 若首列包含日期/时间相关词汇，推荐折线图
-        if (firstCol.contains("date") || firstCol.contains("time") || firstCol.contains("月") || firstCol.contains("日") || firstCol.contains("年")) {
-            return "line";
-        }
-
-        // 2. 若数据行数在 2~6 行之间，且有分类与汇总金额，适合饼图
-        if (rows.size() >= 2 && rows.size() <= 6 && (firstCol.contains("类") || firstCol.contains("渠道") || firstCol.contains("等级") || firstCol.contains("status"))) {
-            return "pie";
-        }
-
-        // 3. 多数对比场景（大区排行、品类对比、销售榜单）首选柱状图
-        return "bar";
+        String lower = colName.trim().toLowerCase(Locale.ROOT);
+        return lower.equals("id")
+                || lower.endsWith("_id")
+                || lower.endsWith("id")
+                || lower.contains("编号")
+                || lower.contains("编码")
+                || lower.equals("序号")
+                || lower.contains("version")
+                || lower.contains("版本")
+                || lower.contains("sort")
+                || lower.contains("排序")
+                || lower.equals("port")
+                || lower.contains("端口")
+                || lower.startsWith("is_")
+                || lower.contains("status_code");
     }
 
     /**
-     * 自动组装标准化 ECharts 配置项
+     * 对候选文本列打分，精准挑选最适合作为图表 X 轴的维度列：
+     * - 优先选人类可读主名称/标题列（如 演出主标题、客户名称、商品名称）或首列分组维度（如 城市、大区、日期）；
+     * - 明确降权编码/单号（如 演出编码 BJ-PHANTOM-2026）与超长副标题/描述列，避免拿编码或正文当 X 轴。
      */
-    private Map<String, Object> buildEChartsOptions(String chartType, List<String> columns, List<Map<String, Object>> rows, String title) {
-        if (rows.isEmpty() || columns.size() < 2) {
-            return Map.of();
+    static String selectBestDimensionColumn(List<String> columns, List<Map<String, Object>> rows) {
+        if (columns == null || columns.isEmpty()) {
+            return "";
+        }
+        if (rows == null || rows.isEmpty()) {
+            return columns.get(0);
         }
 
-        // 智能选择 X 轴维度列：优先选第一个可读的名称/文本维度列（避免拿裸 user_id 当 X 轴，同时过滤非数值的文本列进入柱状图 series）
-        String xCol = columns.get(0);
+        // 先统计每个非数值文本列的平均字符长度，辅助识别长文本描述列
+        Map<String, Double> avgLenMap = new HashMap<>();
+        int shortTextColCount = 0;
         for (String col : columns) {
-            Object sample = rows.get(0).get(col);
-            boolean isText = sample != null && !(sample instanceof Number);
-            String lower = col.toLowerCase();
-            if (isText && (lower.contains("名") || lower.contains("客户") || lower.contains("大区")
-                    || lower.contains("品类") || lower.contains("产品") || lower.contains("商品")
-                    || lower.contains("演出") || lower.contains("部门") || lower.contains("日期")
-                    || lower.contains("月") || lower.contains("日") || lower.contains("name")
-                    || lower.contains("title") || lower.contains("category"))) {
-                xCol = col;
-                break;
+            boolean hasNumber = false;
+            boolean hasNonNull = false;
+            int totalLen = 0;
+            int count = 0;
+            for (Map<String, Object> row : rows) {
+                Object v = row.get(col);
+                if (v != null) {
+                    hasNonNull = true;
+                    if (v instanceof Number) {
+                        hasNumber = true;
+                        break;
+                    }
+                    totalLen += String.valueOf(v).trim().length();
+                    count++;
+                }
             }
-        }
-        if (rows.get(0).get(xCol) instanceof Number) {
-            for (String col : columns) {
-                Object sample = rows.get(0).get(col);
-                if (sample != null && !(sample instanceof Number)) {
-                    xCol = col;
-                    break;
+            if (hasNonNull && !hasNumber && count > 0) {
+                double avg = (double) totalLen / count;
+                avgLenMap.put(col, avg);
+                if (avg <= 36.0) {
+                    shortTextColCount++;
                 }
             }
         }
 
+        String bestCol = null;
+        int bestScore = Integer.MIN_VALUE;
+
+        for (int idx = 0; idx < columns.size(); idx++) {
+            String col = columns.get(idx);
+            if (!avgLenMap.containsKey(col)) {
+                continue;
+            }
+            String lower = col.trim().toLowerCase(Locale.ROOT);
+            double avgLen = avgLenMap.get(col);
+
+            int score = 50;
+            boolean isLongProseCol = lower.contains("副标题") || lower.contains("描述") || lower.contains("详情")
+                    || lower.contains("简介") || lower.contains("备注") || lower.contains("内容")
+                    || lower.contains("原因") || lower.contains("规则") || lower.contains("链接")
+                    || lower.contains("海报") || lower.contains("头像") || lower.contains("subtitle")
+                    || lower.contains("desc") || lower.contains("content") || lower.contains("detail")
+                    || lower.contains("remark") || lower.contains("summary") || lower.contains("url")
+                    || lower.contains("poster") || lower.contains("avatar") || lower.contains("json");
+
+            boolean isCodeCol = lower.contains("编码") || lower.contains("编号") || lower.contains("单号")
+                    || lower.contains("代码") || lower.contains("核验码") || lower.contains("code")
+                    || lower.endsWith("_no") || lower.contains("order_no") || lower.contains("trace_id")
+                    || lower.contains("thread_id") || lower.contains("key") || lower.contains("hash")
+                    || lower.equals("id") || lower.endsWith("_id") || lower.endsWith("id");
+
+            boolean isPrimaryTitleCol = !isLongProseCol && !isCodeCol && (
+                    lower.contains("主标题") || lower.contains("标题") || lower.contains("名称")
+                            || lower.contains("姓名") || lower.contains("昵称") || lower.contains("客户")
+                            || lower.contains("用户名") || lower.contains("商品名") || lower.contains("产品名")
+                            || lower.contains("演出名") || lower.contains("部门名")
+                            || lower.contains("title") || lower.contains("name")
+                            || lower.contains("username") || lower.contains("nickname")
+            );
+
+            boolean isGroupingCol = !isLongProseCol && !isCodeCol && (
+                    lower.contains("日期") || lower.contains("月份") || lower.contains("年份")
+                            || lower.contains("时间") || lower.contains("大区") || lower.contains("城市")
+                            || lower.contains("省份") || lower.contains("品类") || lower.contains("分类")
+                            || lower.contains("等级") || lower.contains("状态") || lower.contains("渠道")
+                            || lower.contains("部门") || lower.contains("场馆") || lower.contains("类型")
+                            || lower.contains("角色") || lower.contains("date") || lower.contains("time")
+                            || lower.contains("month") || lower.contains("year") || lower.contains("day")
+                            || lower.contains("region") || lower.contains("city") || lower.contains("province")
+                            || lower.contains("category") || lower.contains("tier") || lower.contains("level")
+                            || lower.contains("status") || lower.contains("channel") || lower.contains("dept")
+                            || lower.contains("venue") || lower.contains("type") || lower.contains("role")
+            );
+
+            if (isLongProseCol) {
+                score = -50;
+            } else if (isCodeCol) {
+                score = 15;
+            } else if (isPrimaryTitleCol) {
+                score = 110;
+            } else if (isGroupingCol) {
+                score = 85;
+                // 汇总查询（<=5列）中位于第 1 列的分组/时间维度（如 GROUP BY 城市 / 日期 / 状态）优先做 X 轴
+                if (idx == 0 && columns.size() <= 5) {
+                    score += 30;
+                }
+            }
+
+            if (avgLen > 36.0 && shortTextColCount > 0) {
+                score -= 25;
+            }
+
+            if (score > bestScore) {
+                bestScore = score;
+                bestCol = col;
+            }
+        }
+
+        return bestCol != null ? bestCol : columns.get(0);
+    }
+
+    /**
+     * 提取真实可绘图的数值指标列（严格过滤 ID、编码、版本、排序等非指标数字列，绝不把纯文本列硬塞进指标）。
+     */
+    static List<String> extractMetricColumns(List<String> columns, List<Map<String, Object>> rows, String xCol) {
+        if (columns == null || rows == null || rows.isEmpty()) {
+            return List.of();
+        }
         List<String> metricCols = new ArrayList<>();
         for (String col : columns) {
-            if (col.equals(xCol)) continue;
-            String lower = col.toLowerCase();
-            if (lower.equals("id") || lower.endsWith("_id") || lower.endsWith("id")) continue;
+            if (col.equals(xCol) || isNonMetricNumericColumn(col)) {
+                continue;
+            }
             boolean hasNumeric = rows.stream().anyMatch(r -> r.get(col) instanceof Number);
             if (hasNumeric) {
                 metricCols.add(col);
             }
         }
-        if (metricCols.isEmpty()) {
-            for (String col : columns) {
-                if (!col.equals(xCol)) metricCols.add(col);
+        return metricCols;
+    }
+
+    private enum MetricSemanticGroup {
+        AMOUNT,
+        COUNT_INDEX,
+        RATE_SCORE,
+        OTHER
+    }
+
+    private static MetricSemanticGroup classifyMetricGroup(String colName, double maxAbs) {
+        String lower = colName.trim().toLowerCase(Locale.ROOT);
+        if (lower.contains("金额") || lower.contains("销售额") || lower.contains("票房")
+                || lower.contains("利润") || lower.contains("毛利") || lower.contains("票价")
+                || lower.contains("单价") || lower.contains("成本") || lower.contains("消费")
+                || lower.contains("退款") || lower.contains("实付") || lower.contains("总额")
+                || lower.contains("客单价") || lower.contains("price") || lower.contains("amount")
+                || lower.contains("revenue") || lower.contains("profit") || lower.contains("cost")
+                || lower.contains("fee") || lower.contains("gmv")) {
+            return MetricSemanticGroup.AMOUNT;
+        }
+        if (lower.contains("评分") || lower.contains("率") || lower.contains("占比")
+                || lower.contains("比例") || lower.contains("折扣") || lower.contains("rating")
+                || lower.contains("rate") || lower.contains("ratio") || lower.contains("percent")
+                || lower.contains("discount")
+                || (lower.contains("score") && maxAbs <= 10.0)) {
+            return MetricSemanticGroup.RATE_SCORE;
+        }
+        if (lower.contains("数量") || lower.contains("人数") || lower.contains("单数")
+                || lower.contains("订单量") || lower.contains("笔数") || lower.contains("次数")
+                || lower.contains("销量") || lower.contains("座位") || lower.contains("余座")
+                || lower.contains("已售") || lower.contains("库存") || lower.contains("分片")
+                || lower.contains("热度") || lower.contains("指数") || lower.contains("积分")
+                || lower.contains("耗时") || lower.contains("行数") || lower.contains("count")
+                || lower.contains("num") || lower.contains("qty") || lower.contains("hot")
+                || lower.contains("index") || lower.contains("points") || lower.contains("latency")) {
+            return MetricSemanticGroup.COUNT_INDEX;
+        }
+        return MetricSemanticGroup.OTHER;
+    }
+
+    /**
+     * 当查询返回 3 个及以上跨量级数值列（例如 观众评分9.8 + 最低票价280 + 最高票价980 + 热度指数9900）时，
+     * 挑选最协调的默认绘图指标组合（最多 2 个同量级主指标 + 最多 1 个跨量级副轴指标），防止 3 种以上量级互相压扁。
+     */
+    static List<String> selectDefaultChartMetrics(List<String> metricCols, Map<String, Double> maxMap) {
+        if (metricCols == null || metricCols.size() <= 2) {
+            return metricCols == null ? List.of() : new ArrayList<>(metricCols);
+        }
+
+        // 先按语义单位分组，并按业务优先级排序：金额/票价 > 数量/热度 > 其他 > 评分/比率
+        Map<MetricSemanticGroup, List<String>> grouped = new LinkedHashMap<>();
+        for (MetricSemanticGroup g : List.of(
+                MetricSemanticGroup.AMOUNT,
+                MetricSemanticGroup.COUNT_INDEX,
+                MetricSemanticGroup.OTHER,
+                MetricSemanticGroup.RATE_SCORE
+        )) {
+            grouped.put(g, new ArrayList<>());
+        }
+        for (String col : metricCols) {
+            MetricSemanticGroup g = classifyMetricGroup(col, maxMap.getOrDefault(col, 0.0));
+            grouped.get(g).add(col);
+        }
+
+        // 1. 优先选择成员最多（且同量级相近 < 8 倍）的主指标组，最多取 2 列作为左轴柱状
+        List<String> primary = new ArrayList<>();
+        MetricSemanticGroup primaryGroup = null;
+        for (Map.Entry<MetricSemanticGroup, List<String>> entry : grouped.entrySet()) {
+            List<String> cols = entry.getValue();
+            if (cols.isEmpty()) continue;
+            List<String> coherent = pickScaleCoherentSubset(cols, maxMap, 2);
+            if (primary.isEmpty() || (coherent.size() > primary.size() && entry.getKey() != MetricSemanticGroup.RATE_SCORE)) {
+                primary = coherent;
+                primaryGroup = entry.getKey();
             }
+        }
+
+        List<String> selected = new ArrayList<>(primary);
+        double primaryMin = selected.stream().mapToDouble(c -> maxMap.getOrDefault(c, 0.0)).filter(v -> v > 0).min().orElse(0.0);
+        double primaryMax = selected.stream().mapToDouble(c -> maxMap.getOrDefault(c, 0.0)).max().orElse(0.0);
+
+        // 2. 补充最多 1 个辅助指标（优先不同语义组，既可同量级也可走右轴折线，保证整张图不超过 2 个量级轴）
+        for (Map.Entry<MetricSemanticGroup, List<String>> entry : grouped.entrySet()) {
+            if (entry.getKey() == primaryGroup || entry.getValue().isEmpty()) {
+                continue;
+            }
+            for (String candidate : entry.getValue()) {
+                if (selected.contains(candidate)) continue;
+                double candMax = maxMap.getOrDefault(candidate, 0.0);
+                // 仅选 1 个辅助指标（保证总系列数 <= 3，且最多只需要左右 2 根 Y 轴）
+                if (candMax > 0 || primaryMax == 0) {
+                    selected.add(candidate);
+                    return selected;
+                }
+            }
+        }
+
+        // 若所有指标在同一语义组但超过 2 列，仅保留同量级前 2 列或再补 1 个跨量级列
+        if (selected.size() < 2 && primaryMin >= 0) {
+            for (String col : metricCols) {
+                if (!selected.contains(col)) {
+                    selected.add(col);
+                    if (selected.size() >= 2) break;
+                }
+            }
+        }
+        return selected;
+    }
+
+    private static List<String> pickScaleCoherentSubset(List<String> cols, Map<String, Double> maxMap, int limit) {
+        if (cols.size() <= 1) {
+            return new ArrayList<>(cols);
+        }
+        List<String> best = List.of(cols.get(0));
+        for (int i = 0; i < cols.size(); i++) {
+            double base = maxMap.getOrDefault(cols.get(i), 0.0);
+            List<String> bucket = new ArrayList<>();
+            bucket.add(cols.get(i));
+            for (int j = i + 1; j < cols.size() && bucket.size() < limit; j++) {
+                double other = maxMap.getOrDefault(cols.get(j), 0.0);
+                if (base <= 0 || other <= 0) {
+                    bucket.add(cols.get(j));
+                } else {
+                    double ratio = Math.max(base, other) / Math.min(base, other);
+                    if (ratio < 8.0) {
+                        bucket.add(cols.get(j));
+                    }
+                }
+            }
+            if (bucket.size() > best.size()) {
+                best = bucket;
+            }
+        }
+        return new ArrayList<>(best);
+    }
+
+    /**
+     * 自动推断最优图表类型 (bar / line / pie / table)：
+     * - 无聚合的多属性宽表/实体清单查询（如“查询所有演出”“查询最近10条轨迹”）默认推荐 table（明细数据表）；
+     * - 时间维度趋势推荐 line；小样本单指标分类占比推荐 pie；其余汇总排行推荐 bar。
+     */
+    static String inferChartType(
+            String preference,
+            List<String> columns,
+            List<Map<String, Object>> rows,
+            String userPrompt,
+            String sanitizedSql
+    ) {
+        if (preference != null && !preference.isBlank() && !"auto".equalsIgnoreCase(preference)) {
+            return preference.toLowerCase(Locale.ROOT);
+        }
+
+        if (rows == null || rows.isEmpty() || columns == null || columns.size() < 2) {
+            return "table";
+        }
+
+        String xCol = selectBestDimensionColumn(columns, rows);
+        List<String> metricCols = extractMetricColumns(columns, rows, xCol);
+        if (metricCols.isEmpty()) {
+            return "table";
+        }
+        if (rows.size() == 1 && columns.size() >= 5) {
+            return "table";
+        }
+
+        int textColCount = 0;
+        for (String col : columns) {
+            boolean hasNumber = rows.stream().anyMatch(r -> r.get(col) instanceof Number);
+            boolean hasNonNull = rows.stream().anyMatch(r -> r.get(col) != null);
+            if (hasNonNull && !hasNumber) {
+                textColCount++;
+            }
+        }
+
+        String upperSql = sanitizedSql != null ? sanitizedSql.toUpperCase(Locale.ROOT) : "";
+        boolean hasAggregation = upperSql.contains("GROUP BY")
+                || upperSql.contains("SUM(")
+                || upperSql.contains("COUNT(")
+                || upperSql.contains("AVG(")
+                || upperSql.contains("MAX(")
+                || upperSql.contains("MIN(");
+
+        // 实体清单/全表详情查询（无聚合且多文本属性列）：默认进入明细数据表，避免硬画不合理多柱图
+        if (!hasAggregation && ((columns.size() >= 6 && textColCount >= 3) || textColCount >= 4)) {
+            return "table";
+        }
+
+        String dimLower = xCol.toLowerCase(Locale.ROOT);
+        // 1. 时间/日期维度趋势推荐折线图
+        if (rows.size() >= 2 && (dimLower.contains("date") || dimLower.contains("time")
+                || dimLower.contains("日期") || dimLower.contains("月")
+                || dimLower.contains("日") || dimLower.contains("年") || dimLower.contains("周"))) {
+            return "line";
+        }
+
+        // 2. 小样本单指标分类占比适合饼图
+        if (rows.size() >= 2 && rows.size() <= 6 && metricCols.size() == 1
+                && (dimLower.contains("类") || dimLower.contains("渠道") || dimLower.contains("等级")
+                || dimLower.contains("状态") || dimLower.contains("status")
+                || dimLower.contains("tier") || dimLower.contains("category"))) {
+            return "pie";
+        }
+
+        // 3. 多数对比/排行场景首选柱状图
+        return "bar";
+    }
+
+    /**
+     * 自动组装标准化 ECharts 配置项（智能选维度 + 精选不冲突指标 + 多量级自动双 Y 轴柱线组合）
+     */
+    static Map<String, Object> buildEChartsOptions(String chartType, List<String> columns, List<Map<String, Object>> rows, String title) {
+        if (rows == null || rows.isEmpty() || columns == null || columns.size() < 2) {
+            return Map.of();
+        }
+
+        String xCol = selectBestDimensionColumn(columns, rows);
+        List<String> allMetricCols = extractMetricColumns(columns, rows, xCol);
+        if (allMetricCols.isEmpty()) {
+            return Map.of();
+        }
+
+        Map<String, Double> maxAbsMap = new LinkedHashMap<>();
+        for (String colName : allMetricCols) {
+            double maxAbs = 0.0;
+            for (Map<String, Object> row : rows) {
+                Object val = row.get(colName);
+                if (val instanceof Number n) {
+                    maxAbs = Math.max(maxAbs, Math.abs(n.doubleValue()));
+                }
+            }
+            maxAbsMap.put(colName, maxAbs);
+        }
+
+        List<String> activeMetrics = selectDefaultChartMetrics(allMetricCols, maxAbsMap);
+        if (activeMetrics.isEmpty()) {
+            return Map.of();
         }
 
         List<Object> xData = new ArrayList<>();
@@ -492,7 +814,7 @@ public class DataAgentServiceImpl implements DataAgentService {
         Map<String, Object> options = new HashMap<>();
 
         if ("pie".equalsIgnoreCase(chartType)) {
-            String valCol = metricCols.get(0);
+            String valCol = activeMetrics.get(0);
             List<Map<String, Object>> pieData = new ArrayList<>();
             for (Map<String, Object> row : rows) {
                 pieData.add(Map.of(
@@ -506,7 +828,7 @@ public class DataAgentServiceImpl implements DataAgentService {
             options.put("series", List.of(Map.of(
                     "name", valCol,
                     "type", "pie",
-                    "radius", List.of("35%", "65%"),
+                    "radius", List.of("38%", "66%"),
                     "avoidLabelOverlap", true,
                     "itemStyle", Map.of("borderRadius", 6, "borderColor", "#fff", "borderWidth", 2),
                     "data", pieData
@@ -514,24 +836,20 @@ public class DataAgentServiceImpl implements DataAgentService {
             return options;
         }
 
-        // Bar or Line
+        // Bar / Line / Combo Dual-Axis
         List<Map<String, Object>> seriesList = new ArrayList<>();
         List<String> legendData = new ArrayList<>();
         List<Double> seriesMaxValues = new ArrayList<>();
 
-        for (String colName : metricCols) {
+        for (String colName : activeMetrics) {
             legendData.add(colName);
 
             List<Object> seriesData = new ArrayList<>();
-            double maxAbs = 0.0;
             for (Map<String, Object> row : rows) {
                 Object val = row.get(colName) != null ? row.get(colName) : 0;
                 seriesData.add(val);
-                if (val instanceof Number n) {
-                    maxAbs = Math.max(maxAbs, Math.abs(n.doubleValue()));
-                }
             }
-            seriesMaxValues.add(maxAbs);
+            seriesMaxValues.add(maxAbsMap.getOrDefault(colName, 0.0));
 
             Map<String, Object> seriesItem = new HashMap<>();
             seriesItem.put("name", colName);
@@ -539,34 +857,81 @@ public class DataAgentServiceImpl implements DataAgentService {
             if ("line".equalsIgnoreCase(chartType)) {
                 seriesItem.put("smooth", true);
             } else {
-                seriesItem.put("barMaxWidth", 36);
+                seriesItem.put("barMaxWidth", 34);
                 seriesItem.put("itemStyle", Map.of("borderRadius", List.of(4, 4, 0, 0)));
             }
             seriesItem.put("data", seriesData);
             seriesList.add(seriesItem);
         }
 
-        // 当恰好有 2 个数值指标且量级相差 >= 10 倍（例如 购票数=6 vs 消费总额=5780）时自动启用双 Y 轴，避免小指标柱子被压扁看不见
-        boolean useDualYAxis = seriesList.size() == 2
-                && seriesMaxValues.get(0) > 0
-                && seriesMaxValues.get(1) > 0
-                && (Math.max(seriesMaxValues.get(0), seriesMaxValues.get(1))
-                    / Math.min(seriesMaxValues.get(0), seriesMaxValues.get(1))) >= 10.0;
+        double globalMax = seriesMaxValues.stream().mapToDouble(Double::doubleValue).max().orElse(0.0);
+        double globalMinPos = seriesMaxValues.stream().filter(v -> v > 0).mapToDouble(Double::doubleValue).min().orElse(0.0);
+        boolean useDualYAxis = seriesList.size() >= 2 && globalMinPos > 0 && (globalMax / globalMinPos) >= 8.0;
 
         options.put("tooltip", Map.of("trigger", "axis"));
         options.put("legend", Map.of("data", legendData, "top", 10));
-        options.put("grid", Map.of("left", "3%", "right", "4%", "bottom", "18%", "containLabel", true));
+        options.put("grid", Map.of("left", "3%", "right", "4%", "bottom", "14%", "containLabel", true));
+        // 不写死 rotate: 30，交由前端依据类目数量与长度智能水平双行换行或轻度倾斜
         options.put("xAxis", Map.of(
                 "type", "category",
-                "data", xData,
-                "axisLabel", Map.of("interval", 0, "rotate", 30)
+                "data", xData
         ));
+
         if (useDualYAxis) {
-            seriesList.get(0).put("yAxisIndex", 0);
-            seriesList.get(1).put("yAxisIndex", 1);
+            double splitThreshold = Math.sqrt(globalMax * globalMinPos);
+            List<Integer> highIdx = new ArrayList<>();
+            List<Integer> lowIdx = new ArrayList<>();
+            for (int i = 0; i < seriesList.size(); i++) {
+                if (seriesMaxValues.get(i) >= splitThreshold) {
+                    highIdx.add(i);
+                } else {
+                    lowIdx.add(i);
+                }
+            }
+            // 选择更适合做左轴（柱状）与右轴（平滑折线）的分组：
+            // 多列同量级组优先放左轴柱状；若两侧均为 1 列，优先金额组（或较大值）放左轴柱状、另一指标放右轴折线
+            List<Integer> leftGroup;
+            List<Integer> rightGroup;
+            if (lowIdx.size() > highIdx.size()) {
+                leftGroup = lowIdx;
+                rightGroup = highIdx;
+            } else if (highIdx.size() > lowIdx.size()) {
+                leftGroup = highIdx;
+                rightGroup = lowIdx;
+            } else {
+                MetricSemanticGroup lowSemantic = classifyMetricGroup(activeMetrics.get(lowIdx.get(0)), seriesMaxValues.get(lowIdx.get(0)));
+                MetricSemanticGroup highSemantic = classifyMetricGroup(activeMetrics.get(highIdx.get(0)), seriesMaxValues.get(highIdx.get(0)));
+                if (lowSemantic == MetricSemanticGroup.AMOUNT && highSemantic != MetricSemanticGroup.AMOUNT) {
+                    leftGroup = lowIdx;
+                    rightGroup = highIdx;
+                } else {
+                    leftGroup = highIdx;
+                    rightGroup = lowIdx;
+                }
+            }
+
+            List<String> leftNames = new ArrayList<>();
+            List<String> rightNames = new ArrayList<>();
+            for (int idx : leftGroup) {
+                Map<String, Object> s = seriesList.get(idx);
+                s.put("yAxisIndex", 0);
+                leftNames.add(activeMetrics.get(idx));
+            }
+            for (int idx : rightGroup) {
+                Map<String, Object> s = seriesList.get(idx);
+                s.put("yAxisIndex", 1);
+                s.put("type", "line");
+                s.put("smooth", true);
+                s.put("symbol", "circle");
+                s.put("symbolSize", 7);
+                s.remove("barMaxWidth");
+                s.remove("itemStyle");
+                rightNames.add(activeMetrics.get(idx));
+            }
+
             options.put("yAxis", List.of(
-                    Map.of("type", "value", "name", legendData.get(0)),
-                    Map.of("type", "value", "name", legendData.get(1))
+                    Map.of("type", "value", "name", String.join(" / ", leftNames)),
+                    Map.of("type", "value", "name", String.join(" / ", rightNames))
             ));
         } else {
             options.put("yAxis", Map.of("type", "value"));

@@ -132,4 +132,96 @@ class SqlSafetySandboxServiceImplTest {
         assertFalse(DataAgentServiceImpl.hasMaliciousSqlIntent("你好"));
         assertFalse(DataAgentServiceImpl.hasMaliciousSqlIntent("谁是最大的客户"));
     }
+
+    @Test
+    void dimensionSelectorPrefersHumanTitleOverShowCode() {
+        java.util.List<String> cols = java.util.List.of(
+                "演出ID", "演出编码", "演出主标题", "副标题", "演出分类", "演出城市",
+                "观众评分", "最低票价", "最高票价", "热度指数"
+        );
+        java.util.Map<String, Object> row = new java.util.LinkedHashMap<>();
+        row.put("演出ID", 1);
+        row.put("演出编码", "SH-CYBER-2026");
+        row.put("演出主标题", "「星际回响 · PulseLive」2026 全息交响电音巡演");
+        row.put("副标题", "沉浸式 360° 环形激光穹顶 · 柏林电子乐团联袂呈现");
+        row.put("演出分类", "CONCERT");
+        row.put("演出城市", "上海");
+        row.put("观众评分", 9.8);
+        row.put("最低票价", 380);
+        row.put("最高票价", 1280);
+        row.put("热度指数", 9900);
+
+        String bestX = DataAgentServiceImpl.selectBestDimensionColumn(cols, java.util.List.of(row));
+        assertEquals("演出主标题", bestX, "X-axis should pick 演出主标题 instead of 演出编码 or 副标题");
+    }
+
+    @Test
+    void wideCatalogEntityQueryInfersTableWhileAggregationInfersBar() {
+        java.util.List<String> catalogCols = java.util.List.of(
+                "演出ID", "演出编码", "演出主标题", "副标题", "演出分类", "演出城市",
+                "观众评分", "最低票价", "最高票价", "热度指数"
+        );
+        java.util.Map<String, Object> r1 = new java.util.LinkedHashMap<>();
+        r1.put("演出ID", 1);
+        r1.put("演出编码", "SH-CYBER-2026");
+        r1.put("演出主标题", "星际回响");
+        r1.put("副标题", "沉浸式演出");
+        r1.put("演出分类", "CONCERT");
+        r1.put("演出城市", "上海");
+        r1.put("观众评分", 9.8);
+        r1.put("最低票价", 380);
+        r1.put("最高票价", 1280);
+        r1.put("热度指数", 9900);
+
+        String catalogType = DataAgentServiceImpl.inferChartType(
+                "auto", catalogCols, java.util.List.of(r1),
+                "查询所有演出", "SELECT id AS `演出ID`, show_code AS `演出编码`, title AS `演出主标题` FROM show_info LIMIT 1000;"
+        );
+        assertEquals("table", catalogType, "Wide non-aggregated catalog listing should default to table");
+
+        java.util.List<String> aggCols = java.util.List.of("演出主标题", "购票数量", "消费总额");
+        java.util.Map<String, Object> aggRow = new java.util.LinkedHashMap<>();
+        aggRow.put("演出主标题", "星际回响");
+        aggRow.put("购票数量", 6);
+        aggRow.put("消费总额", 5760);
+
+        String aggType = DataAgentServiceImpl.inferChartType(
+                "auto", aggCols, java.util.List.of(aggRow),
+                "统计各演出票房排行", "SELECT show_title AS `演出主标题`, COUNT(*) AS `购票数量`, SUM(price) AS `消费总额` FROM v_ticket_sales_customer GROUP BY show_title LIMIT 1000;"
+        );
+        assertEquals("bar", aggType, "Aggregated ranking query should default to bar chart");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void multiScaleMetricsAvoidSingleAxisSquashingAndBuildDualYAxisCombo() {
+        java.util.List<String> cols = java.util.List.of(
+                "演出主标题", "观众评分", "最低票价", "最高票价", "热度指数"
+        );
+        java.util.Map<String, Object> r1 = new java.util.LinkedHashMap<>();
+        r1.put("演出主标题", "歌剧魅影");
+        r1.put("观众评分", 9.8);
+        r1.put("最低票价", 280);
+        r1.put("最高票价", 980);
+        r1.put("热度指数", 9900);
+
+        java.util.Map<String, Object> options = DataAgentServiceImpl.buildEChartsOptions(
+                "bar", cols, java.util.List.of(r1), "演出价格与热度对比"
+        );
+
+        java.util.List<java.util.Map<String, Object>> series =
+                (java.util.List<java.util.Map<String, Object>>) options.get("series");
+        assertNotNull(series);
+        assertTrue(series.size() <= 3, "Default chart should not cram 4 incompatible scales onto one chart: " + series.size());
+        assertInstanceOf(java.util.List.class, options.get("yAxis"), "Cross-scale metrics must enable dual Y-axis");
+        java.util.List<?> yAxes = (java.util.List<?>) options.get("yAxis");
+        assertEquals(2, yAxes.size());
+
+        boolean hasRightLine = series.stream()
+                .anyMatch(s -> Integer.valueOf(1).equals(s.get("yAxisIndex")) && "line".equals(s.get("type")));
+        assertTrue(hasRightLine, "Secondary-scale axis should render as smooth line on yAxisIndex=1");
+
+        java.util.Map<String, Object> xAxis = (java.util.Map<String, Object>) options.get("xAxis");
+        assertEquals(java.util.List.of("歌剧魅影"), xAxis.get("data"));
+    }
 }
