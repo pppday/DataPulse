@@ -100,7 +100,7 @@
             :placeholder="nlPlaceholder"
             class="block w-full resize-none bg-transparent px-4 py-3.5 text-sm leading-relaxed text-ink-900 placeholder:text-slate-400 focus:outline-none"
             :disabled="loading"
-            @keydown.enter.ctrl="handleSubmit"
+            @keydown.enter="handleNlEnterKey"
           ></textarea>
         </div>
 
@@ -117,7 +117,14 @@
         </div>
 
         <div class="flex flex-col sm:flex-row items-center justify-between gap-3">
-          <div class="text-xs text-slate-400 flex items-center space-x-2">
+          <div v-if="inputMode === 'nl'" class="text-xs text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span>按</span>
+            <kbd class="dp-kbd">Enter</kbd>
+            <span>生成并执行 SQL ·</span>
+            <kbd class="dp-kbd">Shift + Enter</kbd>
+            <span>换行 · 受 AST 白名单只读沙箱保护</span>
+          </div>
+          <div v-else class="text-xs text-slate-400 flex items-center space-x-2">
             <span>支持快捷键</span>
             <kbd class="dp-kbd">Ctrl + Enter</kbd>
             <span>直接发起执行 · 依然受 AST 白名单只读沙箱保护</span>
@@ -882,6 +889,15 @@ const handleSubmit = () => {
     editableSql.value = directSqlInput.value
     handleExecuteCustomSql(directSqlInput.value)
   }
+}
+
+// 自然语言输入框回车直接生成并执行 SQL（Shift+Enter 保留换行；兼容中文输入法选词确认防误触发）
+const handleNlEnterKey = (event) => {
+  if (event.isComposing || event.keyCode === 229 || event.shiftKey) {
+    return
+  }
+  event.preventDefault()
+  handleSubmit()
 }
 
 const clearInput = () => {
